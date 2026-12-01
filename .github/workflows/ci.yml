@@ -20,7 +20,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Garnet Runtime Review
         uses: garnet-org/action@24833a47c19aad605bb10bcd9b8cad8f318ca187  # GitHub Release v2.6.0
