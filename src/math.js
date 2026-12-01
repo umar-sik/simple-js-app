@@ -9,3 +9,7 @@ export function multiply(a, b) {
 export function greet(name = 'world') {
   return `Hello, ${name}!`;
 }
+
+export function subtract(a, b) {
+  return a - b;
+}
