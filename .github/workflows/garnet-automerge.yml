@@ -1,0 +1,108 @@
+# Auto-merge a pull request when Garnet Runtime Review reports no new runtime
+# behavior for its current head commit, and CI is green.
+#
+# GitHub always runs this workflow from the copy on `main`, so a pull request
+# cannot change the rules that judge it. The workflow never checks out PR code.
+name: Garnet auto-merge
+
+on:
+  # The Garnet App posts one comment per PR and edits it in place.
+  issue_comment:
+    types: [created, edited]
+  # The App's "Garnet record ready" check completes after its final comment.
+  check_run:
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: garnet-automerge-${{ github.event.issue.number || github.event.check_run.pull_requests[0].number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  automerge:
+    if: >-
+      (github.event_name == 'issue_comment'
+        && github.event.issue.pull_request
+        && github.event.comment.user.login == 'garnet-runtime-review[bot]')
+      || (github.event_name == 'check_run'
+        && github.event.check_run.name == 'Garnet record ready'
+        && github.event.check_run.app.slug == 'garnet-runtime-review'
+        && github.event.check_run.pull_requests[0])
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write      # merge the PR
+      pull-requests: read  # read the PR, its files and comments
+      checks: read         # confirm CI passed on the head commit
+      statuses: read
+      actions: write       # dispatch CI on main after the merge
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.issue.number || github.event.check_run.pull_requests[0].number }}
+      # Comma-separated capture_quality values to accept. Garnet's App
+      # currently only declares "best-effort"; set the repository variable
+      # GARNET_AUTOMERGE_CAPTURE=complete to accept complete capture only.
+      ACCEPTED_CAPTURE: ${{ vars.GARNET_AUTOMERGE_CAPTURE || 'complete,best-effort' }}
+      BASE_BRANCH: main
+      THIS_JOB: automerge
+    steps:
+      - name: Evaluate Garnet result and merge
+        run: |
+          set -euo pipefail
+          skip() { echo "Not merging #$PR: $1" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+
+          # 1. The pull request itself.
+          pr=$(gh api "repos/$GH_REPO/pulls/$PR")
+          head=$(jq -r '.head.sha' <<<"$pr")
+          [ "$(jq -r '.state' <<<"$pr")" = open ] || skip "not open"
+          [ "$(jq -r '.draft' <<<"$pr")" = false ] || skip "draft"
+          [ "$(jq -r '.base.ref' <<<"$pr")" = "$BASE_BRANCH" ] || skip "base is not $BASE_BRANCH"
+          [ "$(jq -r '.head.repo.full_name' <<<"$pr")" = "$GH_REPO" ] || skip "opened from a fork"
+
+          # 2. PRs that change CI can change what Garnet records, so a person reviews them.
+          if gh api --paginate "repos/$GH_REPO/pulls/$PR/files" --jq '.[].filename' | grep -q '^\.github/'; then
+            skip "changes files under .github/"
+          fi
+
+          # 3. Garnet's comment, read from the API (never from the event payload).
+          body=$(gh api --paginate --slurp "repos/$GH_REPO/issues/$PR/comments" | jq -r '
+            [ .[][] | select(.user.login == "garnet-runtime-review[bot]"
+                         and (.body | contains("<!-- garnet-runtime-review -->"))) ]
+            | last | .body // empty')
+          [ -n "$body" ] || skip "no Garnet Runtime Review comment"
+          grep -qF 'garnet-control-plane-pending-pr-comment' <<<"$body" && skip "Garnet record still pending"
+
+          marker=$(sed -n 's/^<!-- garnet:commit \([0-9a-f]\{40\}\) -->$/\1/p' <<<"$body" | head -n1)
+          summary=$(sed -n 's/^<!-- garnet:summary \(.*\) -->$/\1/p' <<<"$body" | head -n1)
+          jq -e . >/dev/null 2>&1 <<<"$summary" || skip "garnet:summary missing or not valid JSON"
+          echo "Garnet summary: $summary"
+
+          [ "$marker" = "$head" ] || skip "garnet:commit ($marker) is not the PR head ($head)"
+          [ "$(jq -r '.commit' <<<"$summary")" = "$head" ] || skip "summary commit is not the PR head"
+          [ "$(jq -r '.contract | split(".")[0]' <<<"$summary")" = 11 ] || skip "unknown summary contract $(jq -r '.contract' <<<"$summary")"
+          [ "$(jq -r '.status' <<<"$summary")" = finalized ] || skip "status is $(jq -r '.status' <<<"$summary")"
+          [ "$(jq -r '.outcome' <<<"$summary")" = unchanged ] || skip "outcome is $(jq -r '.outcome' <<<"$summary")"
+          jq -e '.changed == 0 and .added == 0 and .incomplete == 0 and .vanished == 0 and .jobs > 0' >/dev/null <<<"$summary" \
+            || skip "summary counts show change, missing jobs or no recorded jobs"
+          capture=$(jq -r '.capture_quality' <<<"$summary")
+          tr ',' '\n' <<<"$ACCEPTED_CAPTURE" | grep -qxF "$capture" || skip "capture_quality '$capture' not in '$ACCEPTED_CAPTURE'"
+
+          # 4. Every other check on the head commit finished green.
+          checks=$(gh api --paginate --slurp "repos/$GH_REPO/commits/$head/check-runs" \
+            | jq --arg me "$THIS_JOB" '[ .[].check_runs[] | select(.name != $me) ]')
+          jq -e 'length > 1' >/dev/null <<<"$checks" || skip "CI checks not found on head"
+          jq -e 'all(.status == "completed" and (.conclusion | IN("success", "neutral", "skipped")))' >/dev/null <<<"$checks" \
+            || skip "not every check passed: $(jq -c '[.[] | select(.conclusion != "success") | {name, status, conclusion}]' <<<"$checks")"
+          status=$(gh api "repos/$GH_REPO/commits/$head/status")
+          if [ "$(jq -r '.total_count' <<<"$status")" -gt 0 ] && [ "$(jq -r '.state' <<<"$status")" != success ]; then
+            skip "commit status is $(jq -r '.state' <<<"$status")"
+          fi
+
+          # 5. Merge exactly the commit that was evaluated; a newer push makes this fail.
+          gh pr merge "$PR" --squash --match-head-commit "$head"
+          echo "Merged #$PR at $head: Garnet reported no new runtime behavior." | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # Merges made with GITHUB_TOKEN do not trigger push workflows, so run CI
+          # on main explicitly to keep Garnet's baseline history current.
+          gh workflow run ci.yml --ref "$BASE_BRANCH"
